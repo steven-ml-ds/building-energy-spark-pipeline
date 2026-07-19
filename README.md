@@ -44,6 +44,12 @@ single most important design decision here is that **batch and streaming share
 one feature-engineering module** (`energy_pipeline.features`) and one persisted
 Spark ML `Pipeline`, so the two paths physically cannot drift apart.
 
+The three notebooks in `notebooks/` are part of this discipline: they keep the
+exploratory analysis and storytelling but now **delegate all model and feature
+logic to the shared `energy_pipeline` package** (via `sys.path.insert(0, "src")`)
+instead of re-deriving it inline — so even the notebooks cannot drift from the
+batch and streaming code. See [`docs/notebook_execution_notes.md`](docs/notebook_execution_notes.md).
+
 See [`docs/design.md`](docs/design.md) for the architecture decisions and the
 two skew bugs this refactor fixed.
 
@@ -100,7 +106,7 @@ src/energy_pipeline/
 └── dashboard_export.py # entry point: Kafka predictions ▸ Prometheus exporter
 tests/               # pytest suite (incl. skew regression test)
 docker/              # Kafka (KRaft) + Prometheus + Grafana compose & provisioning
-notebooks/           # original notebooks, kept for EDA / storytelling
+notebooks/           # EDA + narrative notebooks (delegate to energy_pipeline)
 docs/design.md       # architecture decisions & fixed bugs
 docs/dashboard.md    # streaming dashboard: how it works & how to run it
 ```
