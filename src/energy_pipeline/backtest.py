@@ -11,6 +11,7 @@ from pyspark.sql import functions as F
 
 from . import datasets, features
 from .config import Config, load_config
+from .schemas import WEATHER_NUMERIC_COLS
 from .spark import build_spark
 
 LABEL = "energy_consumption"
@@ -102,6 +103,31 @@ def meter_audit(meters: DataFrame) -> DataFrame:
     )
 
 
+def previous_weather(weather: DataFrame) -> DataFrame:
+    """Use only observations from the preceding six-hour block for each site."""
+    direction = F.radians("wind_direction")
+    averages = [F.avg(c).alias(c) for c in WEATHER_NUMERIC_COLS if c != "wind_direction"]
+    grouped = (
+        weather.withColumn("interval_start", datasets._interval_start("timestamp"))
+        .groupBy("site_id", "interval_start")
+        .agg(*averages, F.avg(F.sin(direction)).alias("y"), F.avg(F.cos(direction)).alias("x"))
+    )
+    # Opposing directions have no meaningful mean bearing.
+    bearing = F.when(
+        F.col("x") ** 2 + F.col("y") ** 2 > 1e-12,
+        F.pmod(F.degrees(F.atan2("y", "x")), F.lit(360.0)),
+    )
+    # Shift in local wall time, even when a daylight-saving transition crosses the block.
+    next_slot = F.expr(
+        "CAST(CAST(interval_start AS TIMESTAMP_NTZ) + INTERVAL 6 HOURS AS TIMESTAMP)"
+    )
+    return (
+        grouped.withColumn("wind_direction", bearing)
+        .drop("x", "y")
+        .withColumn("interval_start", next_slot)
+    )
+
+
 def observations(frame: DataFrame, timestamp: str, test: bool) -> DataFrame:
     """Restrict the source before any aggregation, history calculation or fit."""
     cutoff = END if test else TEST_START
@@ -112,13 +138,14 @@ def run(spark: SparkSession, config: Config, test: bool) -> dict:
     meters = observations(datasets.load_meters(spark, config), "ts", test).where("meter_type = 'e'")
     intervals = add_baseline(complete_intervals(meters))
     buildings = datasets.load_buildings(spark, config)
-    weather = datasets.aggregate_weather(
+    weather = previous_weather(
         observations(datasets.load_weather(spark, config), "timestamp", test)
     )
     frame = intervals.join(buildings, "building_id").join(
         weather, ["site_id", "interval_start"], "left"
     )
-    prepared = features.engineer_features(frame, "interval_start").persist()
+    prepared = features.engineer_features(frame, "interval_start")
+    prepared = features.add_weekly_features(prepared, "interval_start").persist()
     try:
         return evaluate(prepared, config, test)
     finally:
@@ -127,13 +154,21 @@ def run(spark: SparkSession, config: Config, test: bool) -> dict:
 
 def evaluate(frame: DataFrame, config: Config, test: bool) -> dict:
     train, evaluation = split(frame, test)
-    estimator = GBTRegressor(labelCol=LABEL, maxDepth=3, maxIter=10, seed=config.model.seed)
-    model = features.build_estimator_pipeline(estimator).fit(train)
     eligible = evaluation.where("last_week IS NOT NULL")
-    result = compare(model.transform(eligible))
-    if not result["scored_intervals"]:
-        raise ValueError("No evaluation intervals have a matching previous week")
-    return {"period": "test" if test else "validation", "intervals": evaluation.count(), **result}
+    variants = {"previous_weather": (), "weekly": tuple(features.WEEKLY_INPUTS)}
+    results = {}
+    for name, inputs in variants.items():
+        estimator = GBTRegressor(labelCol=LABEL, maxDepth=3, maxIter=10, seed=config.model.seed)
+        model = features.build_estimator_pipeline(estimator, inputs).fit(train)
+        result = compare(model.transform(eligible))
+        results[name] = result
+        if not result["scored_intervals"]:
+            raise ValueError("No evaluation intervals have a matching previous week")
+    return {
+        "period": "test" if test else "validation",
+        "intervals": evaluation.count(),
+        "models": results,
+    }
 
 
 def main() -> None:
