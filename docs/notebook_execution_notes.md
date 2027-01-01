@@ -25,10 +25,7 @@ older interpreter.
 > **Why `PYSPARK_PYTHON` matters:** without it, Spark's Python worker falls back to
 > the system `python3` (3.14) and dies with `ModuleNotFoundError: No module named 'typing.io'`.
 
-> **Outputs are cleared in version control.** The committed notebooks carry no
-> cell outputs — re-run them locally (Spark + the data files under `data/`) to
-> repopulate. Cell outputs are intentionally not committed so they cannot drift
-> from the code.
+The batch notebook includes saved analysis and metrics from a previous run. The producer and inference notebooks show offline previews using local CSVs and the saved model. Run from the repository root. The live cells require Kafka.
 
 ## Per-notebook status
 
@@ -59,30 +56,13 @@ older interpreter.
   you see `PATH_NOT_FOUND`, set `"jupyter.notebookFileRoot": "${workspaceFolder}"`.
 
 ### 02 — `02_kafka_producer.ipynb`
-- Imports `KafkaProducer` from `kafka` (the pinned `kafka-python==2.0.2`).
-- Broker host is `localhost` (the Docker service name only resolves inside the
-  compose network; the broker advertises `PLAINTEXT://localhost:9092`). Requires
-  the Kafka container: `make kafka-up`.
-- The producer loop is **unbounded** by default; it catches `KeyboardInterrupt`,
-  so interrupt the kernel to stop it cleanly. For a bounded/headless run set
-  **`PRODUCER_MAX_BATCHES`** to cap the number of batches; unset (or `0`) keeps
-  the original unbounded behaviour.
+- The preview displays the JSON payload for three site intervals. The producer averages each weather column by site and six-hour interval before batching. Each event uses the interval start in the configured Spark time zone.
+- Run `make kafka-up` and start the subscription in 03 before publishing. Set `PRODUCER_MAX_BATCHES` to limit the demo. The default publishes the complete CSV.
 
 ### 03 — `03_spark_streaming_prediction.ipynb`
-- Feature engineering calls **`features.engineer_features`** — the same code path
-  01 trains with — so there is no training/serving skew. Missing weather values
-  are mean-imputed **inside the loaded pipeline** (no `fillna(0)`), and every
-  weather numeric is cast to `double` to match the trained dtypes.
-- `meter_type` is reconstructed by cross-joining each weather/building record with
-  `config.METER_TYPES` (the weather feed carries no meter data) — the explicit
-  contract in `design.md` Decision 4.
-- The self-contained pipeline loads via `PipelineModel.load(config.paths.model)`
-  and `transform()` runs directly on the engineered feature stream.
-- **Run it with 02 publishing concurrently** — the Kafka source uses the default
-  `startingOffsets=latest`, so 03 only sees messages produced after each query
-  starts.
-- The `start → show → stop` cells `wait_for_table` / `wait_for_path` before
-  reading, so an unattended run captures real rows instead of empty results.
+- The offline preview decodes a sample payload, joins buildings, expands meter types and scores the records with the saved model. The tables show individual predictions and totals for the sample.
+- Restart the kernel before running the live section so Spark can load the Kafka connector. The queries use `startingOffsets=latest`. Keep 02 publishing while the queries run.
+- Use fresh output and checkpoint directories for a new replay. Older weather messages may contain hourly readings or the legacy notebook format. The current consumer expects one event per site and six-hour interval.
 
 ## Infra reference
 - Start Kafka only: `make kafka-up` · full stack (Kafka+Prometheus+Grafana): `make up` · stop: `make down`.

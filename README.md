@@ -42,7 +42,9 @@ Python package because the headline risk in any ML system is **training/serving
 skew** — the model behaving differently in production than in training. The
 single most important design decision here is that **batch and streaming share
 one feature-engineering module** (`energy_pipeline.features`) and one persisted
-Spark ML `Pipeline`, so the two paths physically cannot drift apart.
+Spark ML `Pipeline`, and the tests compare the resulting feature vectors across the two paths.
+
+The [batch notebook](notebooks/01_batch_ml_energy_prediction.ipynb) includes saved plots and evaluation results. The [producer](notebooks/02_kafka_producer.ipynb) and [streaming](notebooks/03_spark_streaming_prediction.ipynb) notebooks include offline previews and separate live Kafka cells. See the [execution notes](docs/notebook_execution_notes.md) for setup.
 
 See [`docs/design.md`](docs/design.md) for the architecture decisions and the
 two skew bugs this refactor fixed.
@@ -121,8 +123,8 @@ make train ARGS="--sample-fraction 0.05"
 # 4. Start the full stack (Kafka + Prometheus + Grafana), the producer,
 #    the streaming job, and the metrics exporter (separate terminals)
 make up                # Kafka + Prometheus + Grafana
-make produce           # publish weather events
-make stream            # score them through the persisted pipeline
+make stream            # wait for the Kafka subscription to start
+make produce           # publish one weather event per site and six-hour interval
 make dashboard-export  # bridge predictions ▸ Prometheus
 
 # 5. Open the live dashboard

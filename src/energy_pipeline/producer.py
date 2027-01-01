@@ -1,10 +1,7 @@
 """Kafka weather producer (replaces the producer notebook).
 
-Streams rows from ``weather.csv`` to the weather topic as typed JSON batches.
-Unlike the original notebook, each record carries its **real** observation
-timestamp as ``event_time`` (not the wall-clock time of publishing), so the
-downstream watermark and event-time windows are meaningful rather than
-cosmetic.
+Publish one weather event per site and six-hour interval. The event time is
+the start of the observation interval in the Spark session's local time.
 
 Run:
     python -m energy_pipeline.producer --batch-size 120 --interval 5
@@ -27,6 +24,16 @@ from .schemas import WEATHER_NUMERIC_COLS
 log = logging.getLogger("energy_pipeline.producer")
 
 
+def load_intervals(weather_csv: str) -> pd.DataFrame:
+    """Match the training frame's per-site weather averages before batching."""
+    weather = pd.read_csv(weather_csv, parse_dates=["timestamp"])
+    weather["timestamp"] = weather["timestamp"].dt.floor("6h")
+    return (
+        weather.groupby(["timestamp", "site_id"], as_index=False)[WEATHER_NUMERIC_COLS]
+        .mean()
+    )
+
+
 def _iter_batches(df: pd.DataFrame, batch_size: int) -> Iterator[list[dict]]:
     for start in range(0, len(df), batch_size):
         chunk = df.iloc[start : start + batch_size]
@@ -41,25 +48,33 @@ def _to_event(record: dict) -> dict:
     return event
 
 
-def run(config: Config, weather_csv: str, batch_size: int, interval: float) -> None:
+def weather_payload(rows: list[dict]) -> dict:
+    return {
+        "batch_ts": pd.Timestamp.utcnow().isoformat(),
+        "rows": [_to_event(row) for row in rows],
+    }
+
+
+def run(
+    config: Config, weather_csv: str, batch_size: int, interval: float, max_batches: int = 0
+) -> None:
+    df = load_intervals(weather_csv)
+    log.info("Loaded %d site intervals; publishing in batches of %d", len(df), batch_size)
     producer = KafkaProducer(
         bootstrap_servers=config.kafka.bootstrap_servers,
         value_serializer=lambda v: json.dumps(v).encode("utf-8"),
         acks="all",
         retries=3,
     )
-    df = pd.read_csv(weather_csv).sort_values("timestamp")
-    log.info("Loaded %d weather rows; publishing in batches of %d", len(df), batch_size)
 
     try:
-        for rows in _iter_batches(df, batch_size):
-            payload = {
-                "batch_ts": pd.Timestamp.utcnow().isoformat(),
-                "rows": [_to_event(r) for r in rows],
-            }
+        for number, rows in enumerate(_iter_batches(df, batch_size), start=1):
+            payload = weather_payload(rows)
             producer.send(config.kafka.weather_topic, value=payload)
             producer.flush()
             log.info("Published batch of %d events", len(rows))
+            if max_batches and number >= max_batches:
+                break
             time.sleep(interval)
     finally:
         producer.close()

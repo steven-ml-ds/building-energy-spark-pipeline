@@ -179,6 +179,8 @@ dataset/
 checkpoint/
 models/
 output/
+notebooks/data/
+.vscode/
 .DS_Store
 
 # Cursor  
