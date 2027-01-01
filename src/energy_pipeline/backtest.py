@@ -1,0 +1,143 @@
+"""Rolling six-hour electricity forecasts for known buildings in the 2022 dataset."""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+from pyspark.ml.regression import GBTRegressor
+from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import functions as F
+
+from . import datasets, features
+from .config import Config, load_config
+from .spark import build_spark
+
+LABEL = "energy_consumption"
+VALIDATION_START = "2022-10-01"
+TEST_START = "2022-11-01"
+END = "2023-01-01"
+
+
+def complete_intervals(meters: DataFrame) -> DataFrame:
+    """Require exactly one non-null reading for each of the six local hours."""
+    hourly = meters.withColumn("interval_start", datasets._interval_start("ts"))
+    return (
+        hourly.groupBy("building_id", "meter_type", "interval_start")
+        .agg(
+            F.sum("value").alias(LABEL),
+            F.count("*").alias("rows"),
+            F.countDistinct(F.hour("ts")).alias("hours"),
+            F.count("value").alias("readings"),
+        )
+        .where("rows = 6 AND hours = 6 AND readings = 6")
+        .drop("rows", "hours", "readings")
+    )
+
+
+def add_baseline(frame: DataFrame) -> DataFrame:
+    # Order by local calendar slot so missing rows and daylight saving do not shift lags.
+    slot = F.datediff("interval_start", F.lit("2022-01-01")) * 4 + F.hour("interval_start") / 6
+    history = Window.partitionBy("building_id", "meter_type").orderBy(slot.cast("long"))
+    return frame.withColumn("last_week", F.max(LABEL).over(history.rangeBetween(-28, -28)))
+
+
+def split(frame: DataFrame, test: bool) -> tuple[DataFrame, DataFrame]:
+    start = TEST_START if test else VALIDATION_START
+    end = END if test else TEST_START
+    timestamp = F.col("interval_start")
+    train = frame.where((timestamp >= "2022-01-01") & (timestamp < start))
+    evaluation = frame.where((timestamp >= start) & (timestamp < end))
+    return train, evaluation
+
+
+def building_errors(predictions: DataFrame) -> DataFrame:
+    """Score both methods on exactly the same rows and give each building equal weight."""
+    errors = predictions.select(
+        "building_id",
+        F.abs(F.col(LABEL) - F.col("last_week")).alias("weekly"),
+        F.abs(F.col(LABEL) - F.col("prediction")).alias("gbt"),
+    )
+    return errors.groupBy("building_id").agg(
+        F.count("*").alias("rows"),
+        F.avg("weekly").alias("weekly_mae"),
+        F.avg("gbt").alias("gbt_mae"),
+        F.sum(F.col("weekly") ** 2).alias("weekly_sse"),
+        F.sum(F.col("gbt") ** 2).alias("gbt_sse"),
+    )
+
+
+def compare(predictions: DataFrame) -> dict:
+    return (
+        building_errors(predictions)
+        .agg(
+            F.sum("rows").alias("scored_intervals"),
+            F.count("*").alias("buildings"),
+            F.sum((F.col("gbt_mae") < F.col("weekly_mae")).cast("int")).alias("gbt_wins"),
+            F.avg("weekly_mae").alias("weekly_building_mae"),
+            F.avg("gbt_mae").alias("gbt_building_mae"),
+            F.sqrt(F.sum("weekly_sse") / F.sum("rows")).alias("weekly_rmse"),
+            F.sqrt(F.sum("gbt_sse") / F.sum("rows")).alias("gbt_rmse"),
+        )
+        .first()
+        .asDict()
+    )
+
+
+def meter_audit(meters: DataFrame) -> DataFrame:
+    """Separate the suspect steam series from its peers without altering the source."""
+    suspect = (F.col("building_id") == 1099) & (F.col("meter_type") == "s")
+    return meters.groupBy("meter_type", suspect.alias("steam_1099")).agg(
+        F.count("value").alias("readings"),
+        F.percentile_approx("value", 0.5).alias("median"),
+        F.max("value").alias("maximum"),
+        F.sum(F.col("value") ** 2).alias("sum_squares"),
+    )
+
+
+def run(spark: SparkSession, config: Config, test: bool) -> dict:
+    meters = datasets.load_meters(spark, config).where("meter_type = 'e'")
+    intervals = add_baseline(complete_intervals(meters))
+    buildings = datasets.load_buildings(spark, config)
+    weather = datasets.aggregate_weather(datasets.load_weather(spark, config))
+    frame = intervals.join(buildings, "building_id").join(
+        weather, ["site_id", "interval_start"], "left"
+    )
+    prepared = features.engineer_features(frame, "interval_start").persist()
+    try:
+        return evaluate(prepared, config, test)
+    finally:
+        prepared.unpersist()
+
+
+def evaluate(frame: DataFrame, config: Config, test: bool) -> dict:
+    train, evaluation = split(frame, test)
+    estimator = GBTRegressor(labelCol=LABEL, maxDepth=3, maxIter=10, seed=config.model.seed)
+    model = features.build_estimator_pipeline(estimator).fit(train)
+    eligible = evaluation.where("last_week IS NOT NULL")
+    result = compare(model.transform(eligible))
+    if not result["scored_intervals"]:
+        raise ValueError("No evaluation intervals have a matching previous week")
+    return {"period": "test" if test else "validation", "intervals": evaluation.count(), **result}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--test", action="store_true", help="Use the held-out November–December set"
+    )
+    parser.add_argument("--audit", action="store_true", help="Inspect raw meter scales only")
+    args = parser.parse_args()
+    config = load_config()
+    spark = build_spark(config)
+    try:
+        if args.audit:
+            meter_audit(datasets.load_meters(spark, config)).show(truncate=False)
+        else:
+            print(json.dumps(run(spark, config, args.test), indent=2))
+    finally:
+        spark.stop()
+
+
+if __name__ == "__main__":
+    main()
