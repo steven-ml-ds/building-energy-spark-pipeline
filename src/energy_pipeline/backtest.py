@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
+from pathlib import Path
 
+from pyspark.ml import PipelineModel
+from pyspark.ml.feature import SQLTransformer
 from pyspark.ml.regression import GBTRegressor
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
@@ -18,6 +22,16 @@ LABEL = "energy_consumption"
 VALIDATION_START = "2022-10-01"
 TEST_START = "2022-11-01"
 END = "2023-01-01"
+PARTITIONS = 24
+HISTORY_INPUTS = (
+    "last_week",
+    "last_day",
+    "last_interval",
+    "slot_mean",
+    "slot_count",
+    "missing_day",
+    "missing_interval",
+)
 
 
 def complete_intervals(meters: DataFrame) -> DataFrame:
@@ -36,11 +50,26 @@ def complete_intervals(meters: DataFrame) -> DataFrame:
     )
 
 
-def add_baseline(frame: DataFrame) -> DataFrame:
+def add_history(frame: DataFrame) -> DataFrame:
     # Order by local calendar slot so missing rows and daylight saving do not shift lags.
     slot = F.datediff("interval_start", F.lit("2022-01-01")) * 4 + F.hour("interval_start") / 6
     history = Window.partitionBy("building_id", "meter_type").orderBy(slot.cast("long"))
-    return frame.withColumn("last_week", F.max(LABEL).over(history.rangeBetween(-28, -28)))
+    same_slot = (
+        Window.partitionBy("building_id", "meter_type", F.hour("interval_start"))
+        .orderBy(slot.cast("long"))
+        .rangeBetween(-28, -1)
+    )
+    return (
+        frame.withColumn("last_week", F.max(LABEL).over(history.rangeBetween(-28, -28)))
+        .withColumn("last_day", F.max(LABEL).over(history.rangeBetween(-4, -4)))
+        .withColumn("last_interval", F.max(LABEL).over(history.rangeBetween(-1, -1)))
+        .withColumn("slot_mean", F.avg(LABEL).over(same_slot))
+        .withColumn("slot_count", F.count(LABEL).over(same_slot))
+        .withColumn("missing_day", F.col("last_day").isNull().cast("int"))
+        .withColumn("missing_interval", F.col("last_interval").isNull().cast("int"))
+        .withColumn("last_day", F.coalesce("last_day", "last_week"))
+        .withColumn("last_interval", F.coalesce("last_interval", "last_week"))
+    )
 
 
 def split(frame: DataFrame, test: bool) -> tuple[DataFrame, DataFrame]:
@@ -134,9 +163,9 @@ def observations(frame: DataFrame, timestamp: str, test: bool) -> DataFrame:
     return frame.where((F.col(timestamp) >= "2022-01-01") & (F.col(timestamp) < cutoff))
 
 
-def run(spark: SparkSession, config: Config, test: bool) -> dict:
+def run(spark: SparkSession, config: Config, test: bool, output: Path | None = None) -> dict:
     meters = observations(datasets.load_meters(spark, config), "ts", test).where("meter_type = 'e'")
-    intervals = add_baseline(complete_intervals(meters))
+    intervals = add_history(complete_intervals(meters))
     buildings = datasets.load_buildings(spark, config)
     weather = previous_weather(
         observations(datasets.load_weather(spark, config), "timestamp", test)
@@ -145,28 +174,86 @@ def run(spark: SparkSession, config: Config, test: bool) -> dict:
         weather, ["site_id", "interval_start"], "left"
     )
     prepared = features.engineer_features(frame, "interval_start")
-    prepared = features.add_weekly_features(prepared, "interval_start").persist()
+    prepared = features.add_weekly_features(prepared, "interval_start")
+    # Spark samples feature bins by partition. Fix the input order before fitting.
+    prepared = (
+        prepared.repartition(PARTITIONS, "building_id")
+        .sortWithinPartitions("building_id", "interval_start")
+        .persist()
+    )
     try:
-        return evaluate(prepared, config, test)
+        return evaluate(prepared, config, test, output)
     finally:
         prepared.unpersist()
 
 
-def evaluate(frame: DataFrame, config: Config, test: bool) -> dict:
+def fingerprint(frame: DataFrame) -> str:
+    """Order-independent checksum of scoped inputs or predictions, without exporting readings."""
+    hashes = F.xxhash64(*frame.columns).cast("decimal(38,0)")
+    return str(frame.select(F.sum(hashes)).first()[0])
+
+
+def fit_variant(train: DataFrame, inputs: tuple[str, ...], seed: int, log_target: bool):
+    estimator = GBTRegressor(labelCol=LABEL, maxDepth=3, maxIter=10, seed=seed)
+    pipeline = features.build_estimator_pipeline(estimator, inputs)
+    if log_target:
+        # Compress the right tail during fitting and restore the original scale for scoring.
+        train = train.withColumn("log_usage", F.log1p(F.col(LABEL)))
+        estimator.setLabelCol("log_usage").setPredictionCol("log_prediction")
+        inverse = SQLTransformer(
+            statement="SELECT *, GREATEST(0.0, EXP(log_prediction) - 1.0) AS prediction "
+            "FROM __THIS__"
+        )
+        pipeline.setStages([*pipeline.getStages(), inverse])
+    return pipeline.fit(train)
+
+
+def evaluate(frame: DataFrame, config: Config, test: bool, output: Path | None = None) -> dict:
     train, evaluation = split(frame, test)
     eligible = evaluation.where("last_week IS NOT NULL")
-    variants = {"previous_weather": (), "weekly": tuple(features.WEEKLY_INPUTS)}
+    # All variants fit on the same cohort, including the same history availability rule.
+    train = train.where("last_week IS NOT NULL")
+    weekly = tuple(features.WEEKLY_INPUTS)
+    variants = {
+        "previous_weather": (),
+        "weekly": weekly,
+        "history": weekly + HISTORY_INPUTS,
+        "history_log": weekly + HISTORY_INPUTS,
+    }
     results = {}
     for name, inputs in variants.items():
-        estimator = GBTRegressor(labelCol=LABEL, maxDepth=3, maxIter=10, seed=config.model.seed)
-        model = features.build_estimator_pipeline(estimator, inputs).fit(train)
-        result = compare(model.transform(eligible))
-        results[name] = result
+        model = fit_variant(train, inputs, config.model.seed, name == "history_log")
+        predictions = model.transform(eligible)
+        result = compare(predictions)
         if not result["scored_intervals"]:
             raise ValueError("No evaluation intervals have a matching previous week")
+        result["features"] = [*features.ASSEMBLER_INPUTS, *inputs]
+        result["prediction_checksum"] = fingerprint(
+            predictions.select("building_id", "interval_start", "prediction")
+        )
+        if output:
+            path = str(output / name)
+            model.save(path)
+            restored = PipelineModel.load(path).transform(eligible)
+            if (
+                fingerprint(restored.select("building_id", "interval_start", "prediction"))
+                != result["prediction_checksum"]
+            ):
+                raise ValueError(f"Reloaded {name} predictions differ")
+        results[name] = result
     return {
         "period": "test" if test else "validation",
         "intervals": evaluation.count(),
+        "training_intervals": train.count(),
+        "training_checksum": fingerprint(train),
+        "evaluation_checksum": fingerprint(eligible),
+        "seed": config.model.seed,
+        "partitions": PARTITIONS,
+        "max_depth": 3,
+        "max_iter": 10,
+        "spark": frame.sparkSession.version,
+        "python": platform.python_version(),
+        "timezone": frame.sparkSession.conf.get("spark.sql.session.timeZone"),
         "models": results,
     }
 
@@ -176,6 +263,7 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test", action="store_true", help="Use the held-out November–December set")
     mode.add_argument("--audit", action="store_true", help="Inspect raw meter scales only")
+    parser.add_argument("--output", type=Path, help="New directory for models, metrics and chart")
     args = parser.parse_args()
     config = load_config()
     spark = build_spark(config)
@@ -184,7 +272,15 @@ def main() -> None:
             meters = observations(datasets.load_meters(spark, config), "ts", test=False)
             meter_audit(meters.where(F.col("ts") < VALIDATION_START)).show(truncate=False)
         else:
-            print(json.dumps(run(spark, config, args.test), indent=2))
+            if args.output:
+                args.output = args.output.resolve()
+                args.output.mkdir(parents=True, exist_ok=False)
+            report = run(spark, config, args.test, args.output)
+            if args.output:
+                from .forecast_report import save_report
+
+                save_report(report, args.output)
+            print(json.dumps(report, indent=2))
     finally:
         spark.stop()
 
