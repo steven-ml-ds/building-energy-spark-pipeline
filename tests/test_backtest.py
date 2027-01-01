@@ -98,3 +98,10 @@ def test_weekly_features_follow_local_calendar(spark):
     assert monday.is_weekend == 0
     assert monday.week_sin == pytest.approx(0.0)
     assert monday.week_cos == next_monday.week_cos == 1.0
+
+
+def test_validation_excludes_holdout_before_processing(spark):
+    rows = [(datetime(2022, 10, 31, 23),), (datetime(2022, 11, 1),)]
+    frame = spark.createDataFrame(rows, ["ts"])
+    (last,) = backtest.observations(frame, "ts", test=False).collect()
+    assert last.ts == rows[0][0]
