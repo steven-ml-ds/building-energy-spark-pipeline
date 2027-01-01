@@ -43,10 +43,10 @@ def test_compare_weights_buildings_equally(spark):
         ["building_id", backtest.LABEL, "last_week", "prediction"],
     )
     scores = backtest.compare(frame)
-    assert scores["gbt_wins"] == 1
+    assert scores["model_wins"] == 1
     assert scores["weekly_building_mae"] == 1
-    assert scores["gbt_building_mae"] == 2
-    assert scores["gbt_r2"] is None
+    assert scores["model_building_mae"] == 2
+    assert scores["model_r2"] is None
     assert scores["weekly_r2"] is None
 
 
@@ -57,7 +57,7 @@ def test_r2_uses_pooled_variance_across_buildings(spark):
     )
     scores = backtest.compare(frame)
     assert scores["weekly_r2"] == 0
-    assert scores["gbt_r2"] == 1
+    assert scores["model_r2"] == 1
 
 
 def test_audit_separates_suspect_steam_series(spark):
@@ -150,3 +150,19 @@ def test_history_ignores_changes_to_current_and_future_labels(spark):
         )
 
     assert features_at_cutoff(frame) == features_at_cutoff(changed)
+
+
+def test_linear_blend_uses_only_history_at_prediction_time(spark):
+    rows = [(float(i), float(i % 3), float(i % 2), float(i % 5), float(i)) for i in range(1, 30)]
+    train = spark.createDataFrame(
+        rows, ["last_week", "last_day", "last_interval", "slot_mean", backtest.LABEL]
+    )
+    models = backtest.historical_models(train)
+    inputs = train.drop(backtest.LABEL)
+    mean, _, _ = models["slot_mean"]
+    blend, columns, weights = models["linear_blend"]
+    assert mean.transform(inputs).first().prediction == inputs.first().slot_mean
+    assert set(weights) == set(columns)
+    predictions = blend.transform(inputs)
+    assert predictions.where("prediction < 0").count() == 0
+    assert predictions.where("abs(prediction - last_week) > 0.00001").count() == 0

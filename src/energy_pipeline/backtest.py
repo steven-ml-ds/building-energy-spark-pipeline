@@ -7,9 +7,9 @@ import json
 import platform
 from pathlib import Path
 
-from pyspark.ml import PipelineModel
-from pyspark.ml.feature import SQLTransformer
-from pyspark.ml.regression import GBTRegressor
+from pyspark.ml import Pipeline, PipelineModel
+from pyspark.ml.feature import SQLTransformer, VectorAssembler
+from pyspark.ml.regression import GBTRegressor, LinearRegression
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
@@ -87,16 +87,16 @@ def building_errors(predictions: DataFrame) -> DataFrame:
         "building_id",
         LABEL,
         F.abs(F.col(LABEL) - F.col("last_week")).alias("weekly"),
-        F.abs(F.col(LABEL) - F.col("prediction")).alias("gbt"),
+        F.abs(F.col(LABEL) - F.col("prediction")).alias("model"),
     )
     return errors.groupBy("building_id").agg(
         F.count("*").alias("rows"),
         F.sum(LABEL).alias("total"),
         F.sum(F.col(LABEL) ** 2).alias("squares"),
         F.avg("weekly").alias("weekly_mae"),
-        F.avg("gbt").alias("gbt_mae"),
+        F.avg("model").alias("model_mae"),
         F.sum(F.col("weekly") ** 2).alias("weekly_sse"),
-        F.sum(F.col("gbt") ** 2).alias("gbt_sse"),
+        F.sum(F.col("model") ** 2).alias("model_sse"),
     )
 
 
@@ -108,13 +108,13 @@ def compare(predictions: DataFrame) -> dict:
         .agg(
             F.sum("rows").alias("scored_intervals"),
             F.count("*").alias("buildings"),
-            F.sum((F.col("gbt_mae") < F.col("weekly_mae")).cast("int")).alias("gbt_wins"),
+            F.sum((F.col("model_mae") < F.col("weekly_mae")).cast("int")).alias("model_wins"),
             F.when(sst > 0, 1 - F.sum("weekly_sse") / sst).alias("weekly_r2"),
-            F.when(sst > 0, 1 - F.sum("gbt_sse") / sst).alias("gbt_r2"),
+            F.when(sst > 0, 1 - F.sum("model_sse") / sst).alias("model_r2"),
             F.avg("weekly_mae").alias("weekly_building_mae"),
-            F.avg("gbt_mae").alias("gbt_building_mae"),
+            F.avg("model_mae").alias("model_building_mae"),
             F.sqrt(F.sum("weekly_sse") / F.sum("rows")).alias("weekly_rmse"),
-            F.sqrt(F.sum("gbt_sse") / F.sum("rows")).alias("gbt_rmse"),
+            F.sqrt(F.sum("model_sse") / F.sum("rows")).alias("model_rmse"),
         )
         .first()
         .asDict()
@@ -208,6 +208,30 @@ def fit_variant(train: DataFrame, inputs: tuple[str, ...], seed: int, log_target
     return pipeline.fit(train)
 
 
+def historical_models(train: DataFrame) -> dict:
+    """Compare an equal-weight mean with weights estimated from training data only."""
+    average = SQLTransformer(statement="SELECT *, slot_mean AS prediction FROM __THIS__")
+    inputs = ["last_week", "last_day", "last_interval", "slot_mean"]
+    assembler = VectorAssembler(inputCols=inputs, outputCol="history_vector")
+    # A zero intercept keeps the estimate proportional to building load.
+    blend = LinearRegression(
+        featuresCol="history_vector",
+        labelCol=LABEL,
+        predictionCol="raw_estimate",
+        fitIntercept=False,
+        solver="normal",
+    )
+    floor = SQLTransformer(
+        statement="SELECT *, GREATEST(0.0, raw_estimate) AS prediction FROM __THIS__"
+    )
+    model = Pipeline(stages=[assembler, blend, floor]).fit(train)
+    weights = dict(zip(inputs, model.stages[1].coefficients.toArray().tolist()))
+    return {
+        "slot_mean": (PipelineModel(stages=[average]), ["slot_mean"], None),
+        "linear_blend": (model, inputs, weights),
+    }
+
+
 def evaluate(frame: DataFrame, config: Config, test: bool, output: Path | None = None) -> dict:
     train, evaluation = split(frame, test)
     eligible = evaluation.where("last_week IS NOT NULL")
@@ -220,14 +244,24 @@ def evaluate(frame: DataFrame, config: Config, test: bool, output: Path | None =
         "history": weekly + HISTORY_INPUTS,
         "history_log": weekly + HISTORY_INPUTS,
     }
+    candidates = {
+        name: (
+            fit_variant(train, inputs, config.model.seed, name == "history_log"),
+            [*features.ASSEMBLER_INPUTS, *inputs],
+            None,
+        )
+        for name, inputs in variants.items()
+    }
+    candidates.update(historical_models(train))
     results = {}
-    for name, inputs in variants.items():
-        model = fit_variant(train, inputs, config.model.seed, name == "history_log")
+    for name, (model, inputs, weights) in candidates.items():
         predictions = model.transform(eligible)
         result = compare(predictions)
         if not result["scored_intervals"]:
             raise ValueError("No evaluation intervals have a matching previous week")
-        result["features"] = [*features.ASSEMBLER_INPUTS, *inputs]
+        result["features"] = inputs
+        if weights is not None:
+            result["weights"] = weights
         result["prediction_checksum"] = fingerprint(
             predictions.select("building_id", "interval_start", "prediction")
         )
