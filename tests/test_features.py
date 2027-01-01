@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 
+import pytest
+from pyspark.ml import Pipeline
 from pyspark.ml.regression import GBTRegressor
 
-from energy_pipeline import features
+from energy_pipeline import datasets, features, producer, stream_infer
+from energy_pipeline.config import Config, Paths
 
 
 def _sample_rows():
@@ -54,16 +58,33 @@ def test_time_features_are_not_collapsed(spark):
     assert len(sins) > 1, "time_sin collapsed to a single value (skew bug regression)"
 
 
-def test_train_serve_parity(spark):
-    """The same timestamp yields identical features regardless of call site."""
-    row = _sample_rows()[2]  # hour=12
-    df = spark.createDataFrame([row])
-    a = features.engineer_features(df, ts_col="event_time").first()
-    b = features.engineer_features(df, ts_col="event_time").first()
-    # wind_dir_sin/cos are produced inside the pipeline (after imputation), not
-    # by engineer_features, so they are not asserted here.
-    for col in ("time_sin", "time_cos", "month_sin", "log_square_feet", "decade"):
-        assert a[col] == b[col]
+def test_train_serve_parity(spark, tmp_path):
+    """Compare actual training and Kafka inputs after fitting one preprocessor."""
+    config = Config(paths=Paths(data_root=str(tmp_path)))
+    (tmp_path / "building_information.csv").write_text(
+        "site_id,building_id,primary_use,square_feet,floor_count,row_id,year_built,"
+        "latent_y,latent_s,latent_r\n1,102,Education,10002,3,1,1995,0.1,0.2,0.3\n"
+    )
+    buildings = datasets.load_buildings(spark, config)
+    (tmp_path / "meters.csv").write_text(
+        "building_id,meter_type,ts,value,row_id\n102,e,2022-06-01 13:00:00,500,1\n"
+    )
+    (tmp_path / "weather.csv").write_text(
+        "site_id,timestamp,air_temperature,cloud_coverage,dew_temperature,"
+        "sea_level_pressure,wind_direction,wind_speed\n"
+        "1,2022-06-01 13:00:00,18,,10,1013,180,5\n"
+        "1,2022-06-01 17:00:00,22,2,10,1013,180,5\n"
+    )
+    train = datasets.build_training_frame(spark, config)
+    intervals = producer.load_intervals(config.paths.weather)
+    payload = producer.weather_payload(intervals.to_dict("records"))
+    raw = spark.createDataFrame([(json.dumps(payload),)], ["value"])
+    serving = stream_infer.build_feature_frame(raw, buildings, config).where("meter_type = 'e'")
+
+    model = Pipeline(stages=features.build_preprocessing_stages()).fit(train)
+    expected = model.transform(train).select("features").first().features
+    (actual,) = model.transform(serving).select("features").collect()
+    assert actual.features.toArray() == pytest.approx(expected.toArray())
 
 
 def test_building_features(spark):

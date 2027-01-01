@@ -41,9 +41,10 @@ fails if the cyclical features ever collapse again.
 
 ## Decision 3 — Real event-time, bounded streaming state
 
-- The producer stamps each record with its **actual observation timestamp**
-  (`event_time`), not wall-clock publish time, so the watermark and event-time
-  windows are meaningful.
+- The CSV producer averages weather by site and six-hour interval before sending
+  each event. Its `event_time` is the start of that interval in the configured
+  Spark time zone. A live publisher must follow the same contract to avoid
+  counting the same six-hour prediction multiple times.
 - Windowed aggregations use `outputMode("append")` with a watermark, so
   streaming state is bounded (the original `complete` mode grew state forever).
 

@@ -39,7 +39,6 @@ def _checkpoint(config: Config, name: str) -> str:
 def build_feature_stream(spark: SparkSession, config: Config) -> DataFrame:
     """Read the weather topic and produce the model-ready feature stream."""
     buildings = spark.read.csv(config.paths.buildings_stream, header=True, schema=BUILDINGS_SCHEMA)
-    meter_types = spark.createDataFrame([(m,) for m in METER_TYPES], ["meter_type"])
 
     raw = (
         spark.readStream.format("kafka")
@@ -49,14 +48,21 @@ def build_feature_stream(spark: SparkSession, config: Config) -> DataFrame:
         .load()
     )
 
+    return build_feature_frame(raw, buildings, config)
+
+
+def build_feature_frame(raw: DataFrame, buildings: DataFrame, config: Config) -> DataFrame:
+    """Decode Kafka values and apply the same transformations to preview batches."""
     events = (
         raw.select(F.from_json(F.col("value").cast("string"), WEATHER_BATCH_SCHEMA).alias("d"))
         .select(F.explode("d.rows").alias("e"))
         .select("e.*")
-        .withWatermark("event_time", config.stream.watermark)
     )
 
-    enriched = events.join(buildings, on="site_id", how="left").crossJoin(meter_types)
+    if raw.isStreaming:
+        events = events.withWatermark("event_time", config.stream.watermark)
+    meter_types = raw.sparkSession.createDataFrame([(m,) for m in METER_TYPES], ["meter_type"])
+    enriched = events.join(buildings, on="site_id", how="inner").crossJoin(meter_types)
     return features.engineer_features(enriched, ts_col="event_time")
 
 
