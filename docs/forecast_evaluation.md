@@ -8,7 +8,7 @@ python -m energy_pipeline.backtest
 python -m energy_pipeline.backtest --test
 ```
 
-The audit reports raw hourly statistics by meter type and separates building 1099's steam
+The audit reports January–September raw hourly statistics by meter type and separates building 1099's steam
 meter. Its extreme readings require unit and meter checks before using steam for training.
 The electricity experiment uses known buildings from `meters.csv`. It requires one reading
 for every hour of each six-hour interval. The existing batch model is the reference, with
@@ -16,6 +16,7 @@ fixed GBT depth 3 and 10 iterations. This reference uses observed weather from t
 interval, which is only available retrospectively.
 
 The default run trains on January through September 2022 and validates on October.
+Validation filters both raw sources before aggregation to exclude November and December.
 Reserve `--test` for the final comparison. It trains on January through October and
 scores November and December. Each six-hour forecast can use readings available at
 the start of that interval, including earlier observations from the evaluation period.

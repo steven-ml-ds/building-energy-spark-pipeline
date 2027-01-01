@@ -102,11 +102,19 @@ def meter_audit(meters: DataFrame) -> DataFrame:
     )
 
 
+def observations(frame: DataFrame, timestamp: str, test: bool) -> DataFrame:
+    """Restrict the source before any aggregation, history calculation or fit."""
+    cutoff = END if test else TEST_START
+    return frame.where((F.col(timestamp) >= "2022-01-01") & (F.col(timestamp) < cutoff))
+
+
 def run(spark: SparkSession, config: Config, test: bool) -> dict:
-    meters = datasets.load_meters(spark, config).where("meter_type = 'e'")
+    meters = observations(datasets.load_meters(spark, config), "ts", test).where("meter_type = 'e'")
     intervals = add_baseline(complete_intervals(meters))
     buildings = datasets.load_buildings(spark, config)
-    weather = datasets.aggregate_weather(datasets.load_weather(spark, config))
+    weather = datasets.aggregate_weather(
+        observations(datasets.load_weather(spark, config), "timestamp", test)
+    )
     frame = intervals.join(buildings, "building_id").join(
         weather, ["site_id", "interval_start"], "left"
     )
@@ -130,16 +138,16 @@ def evaluate(frame: DataFrame, config: Config, test: bool) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--test", action="store_true", help="Use the held-out November–December set"
-    )
-    parser.add_argument("--audit", action="store_true", help="Inspect raw meter scales only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test", action="store_true", help="Use the held-out November–December set")
+    mode.add_argument("--audit", action="store_true", help="Inspect raw meter scales only")
     args = parser.parse_args()
     config = load_config()
     spark = build_spark(config)
     try:
         if args.audit:
-            meter_audit(datasets.load_meters(spark, config)).show(truncate=False)
+            meters = observations(datasets.load_meters(spark, config), "ts", test=False)
+            meter_audit(meters.where(F.col("ts") < VALIDATION_START)).show(truncate=False)
         else:
             print(json.dumps(run(spark, config, args.test), indent=2))
     finally:

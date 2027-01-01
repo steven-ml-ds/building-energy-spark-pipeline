@@ -67,3 +67,10 @@ def test_audit_separates_suspect_steam_series(spark):
         ("s", False): 1.0,
         ("e", False): 2.0,
     }
+
+
+def test_validation_excludes_holdout_before_processing(spark):
+    rows = [(datetime(2022, 10, 31, 23),), (datetime(2022, 11, 1),)]
+    frame = spark.createDataFrame(rows, ["ts"])
+    (last,) = backtest.observations(frame, "ts", test=False).collect()
+    assert last.ts == rows[0][0]
