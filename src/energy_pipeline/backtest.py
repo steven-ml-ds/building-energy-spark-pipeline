@@ -7,7 +7,7 @@ import json
 import platform
 from pathlib import Path
 
-from pyspark.ml import Pipeline, PipelineModel
+from pyspark.ml import PipelineModel
 from pyspark.ml.feature import SQLTransformer, VectorAssembler
 from pyspark.ml.regression import GBTRegressor, LinearRegression
 from pyspark.sql import DataFrame, SparkSession, Window
@@ -221,11 +221,15 @@ def historical_models(train: DataFrame) -> dict:
         fitIntercept=False,
         solver="normal",
     )
-    floor = SQLTransformer(
-        statement="SELECT *, GREATEST(0.0, raw_estimate) AS prediction FROM __THIS__"
+    fitted = blend.fit(assembler.transform(train))
+    # Distributed reduction order can perturb the last digits of the fitted weights.
+    # Freeze the deployed expression at a precision finer than the meter readings.
+    weights = {name: round(float(value), 10) for name, value in zip(inputs, fitted.coefficients)}
+    terms = " + ".join(f"{value:.10f} * {name}" for name, value in weights.items())
+    estimate = SQLTransformer(
+        statement=f"SELECT *, GREATEST(0.0, {terms}) AS prediction FROM __THIS__"
     )
-    model = Pipeline(stages=[assembler, blend, floor]).fit(train)
-    weights = dict(zip(inputs, model.stages[1].coefficients.toArray().tolist()))
+    model = PipelineModel(stages=[estimate])
     return {
         "slot_mean": (PipelineModel(stages=[average]), ["slot_mean"], None),
         "linear_blend": (model, inputs, weights),
@@ -274,7 +278,10 @@ def evaluate(frame: DataFrame, config: Config, test: bool, output: Path | None =
                 != result["prediction_checksum"]
             ):
                 raise ValueError(f"Reloaded {name} predictions differ")
-        results[name] = result
+        results[name] = {
+            key: round(value, 10) if isinstance(value, float) else value
+            for key, value in result.items()
+        }
     return {
         "period": "test" if test else "validation",
         "intervals": evaluation.count(),

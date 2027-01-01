@@ -54,6 +54,12 @@ checksums of the processed rows, not hashes of the untouched files. The recorded
 partitions and stable ordering reduce variation in Spark's split sampling. Compare
 predictions rather than model directory bytes, which contain generated IDs.
 
+The first two linear fits differed by about 1e-14 in the learned weights because
+distributed floating-point sums can be reduced in different orders. Freeze the
+learned expression at ten decimal places before evaluating and saving it. Report
+metrics to the same precision. Prediction checksums still use the actual predictions
+without rounding. This distinguishes reproducibility from agreement after formatting.
+
 The fit and scoring cohorts both require a previous week reading. The history model
 adds the previous six hours, same time yesterday, last week and a seven-day same-slot
 mean and count. Missing recent observations use last week with explicit missing flags.
