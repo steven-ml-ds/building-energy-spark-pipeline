@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 
 import pytest
+from pyspark.sql import functions as F
 
 from energy_pipeline import backtest, features
 from energy_pipeline.schemas import WEATHER_NUMERIC_COLS
@@ -24,7 +25,7 @@ def test_weekly_baseline_uses_exact_slot_and_prior_split(spark):
     frame = spark.createDataFrame(
         rows, ["building_id", "meter_type", "interval_start", backtest.LABEL]
     )
-    history = backtest.add_baseline(frame)
+    history = backtest.add_history(frame)
     train, validation = backtest.split(history, test=False)
     assert train.count() == 2
     assert {r.energy_consumption: r.last_week for r in validation.collect()} == {
@@ -105,3 +106,47 @@ def test_validation_excludes_holdout_before_processing(spark):
     frame = spark.createDataFrame(rows, ["ts"])
     (last,) = backtest.observations(frame, "ts", test=False).collect()
     assert last.ts == rows[0][0]
+
+
+def test_history_uses_only_prior_slots_of_same_meter(spark):
+    start = datetime(2022, 10, 1, 6)
+    rows = [
+        (1, "e", start + timedelta(hours=h), value)
+        for h, value in [(0, 10.0), (144, 20.0), (162, 30.0), (168, 500.0), (174, 999.0)]
+    ]
+    rows.append((1, "s", start + timedelta(hours=144), 300.0))
+    frame = spark.createDataFrame(
+        rows, ["building_id", "meter_type", "interval_start", backtest.LABEL]
+    )
+    history = backtest.add_history(frame)
+    row = history.where("energy_consumption = 500").first()
+    assert (row.last_week, row.last_day, row.last_interval) == (10.0, 20.0, 30.0)
+    assert (row.slot_mean, row.slot_count) == (15.0, 2)
+    assert row.missing_day == row.missing_interval == 0
+    earlier = history.where("energy_consumption = 20").first()
+    assert earlier.last_week is None
+    assert earlier.slot_mean == 10.0
+    assert earlier.missing_day == earlier.missing_interval == 1
+
+
+def test_history_ignores_changes_to_current_and_future_labels(spark):
+    start = datetime(2022, 10, 1, 6)
+    rows = [(1, "e", start + timedelta(days=d), float(d)) for d in range(10)]
+    frame = spark.createDataFrame(
+        rows, ["building_id", "meter_type", "interval_start", backtest.LABEL]
+    )
+    cutoff = start + timedelta(days=7)
+    changed = frame.withColumn(
+        backtest.LABEL,
+        F.when(F.col("interval_start") >= cutoff, 999.0).otherwise(F.col(backtest.LABEL)),
+    )
+
+    def features_at_cutoff(source):
+        return (
+            backtest.add_history(source)
+            .where(F.col("interval_start") == cutoff)
+            .select(*backtest.HISTORY_INPUTS)
+            .first()
+        )
+
+    assert features_at_cutoff(frame) == features_at_cutoff(changed)
