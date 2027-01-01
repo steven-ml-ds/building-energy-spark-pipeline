@@ -27,7 +27,7 @@ def save_report(report: dict, output: Path) -> None:
         f"{baseline['buildings']:,} buildings · {baseline['scored_intervals']:,} matched intervals"
     )
     for axis, (title, key) in zip(axes, scores):
-        values = [baseline[f"weekly_{key}"], *[m[f"gbt_{key}"] for m in models.values()]]
+        values = [baseline[f"weekly_{key}"], *[m[f"model_{key}"] for m in models.values()]]
         bars = axis.barh(names, values, color=["#475569"] + ["#087e83"] * len(models))
         axis.set_title("R²    ·    Goal 0.80" if key == "r2" else title)
         axis.spines[["top", "right"]].set_visible(False)
