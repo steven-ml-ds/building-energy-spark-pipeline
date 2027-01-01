@@ -125,7 +125,22 @@ def engineer_features(df: DataFrame, ts_col: str) -> DataFrame:
     return df
 
 
-def build_preprocessing_stages() -> list:
+def add_weekly_features(df: DataFrame, ts_col: str) -> DataFrame:
+    """Encode local Monday as day zero and preserve continuity across Sundays."""
+    day = (F.dayofweek(ts_col) + 5) % 7
+    slot = day * _INTERVALS_PER_DAY + F.col("time_interval_num")
+    angle = 2 * math.pi * slot / (7 * _INTERVALS_PER_DAY)
+    return (
+        df.withColumn("is_weekend", (day >= 5).cast("int"))
+        .withColumn("week_sin", F.sin(angle))
+        .withColumn("week_cos", F.cos(angle))
+    )
+
+
+WEEKLY_INPUTS = ["is_weekend", "week_sin", "week_cos"]
+
+
+def build_preprocessing_stages(extra_inputs: tuple[str, ...] = ()) -> list:
     """ML pipeline stages that learn from training data and are persisted.
 
     Folding these into the saved ``PipelineModel`` is what removes the
@@ -148,11 +163,13 @@ def build_preprocessing_stages() -> list:
             OneHotEncoder(inputCols=[f"{col}_idx"], outputCols=[f"{col}_ohe"], handleInvalid="keep")
         )
     stages.append(
-        VectorAssembler(inputCols=ASSEMBLER_INPUTS, outputCol="features", handleInvalid="keep")
+        VectorAssembler(
+            inputCols=[*ASSEMBLER_INPUTS, *extra_inputs], outputCol="features", handleInvalid="keep"
+        )
     )
     return stages
 
 
-def build_estimator_pipeline(estimator) -> Pipeline:
+def build_estimator_pipeline(estimator, extra_inputs: tuple[str, ...] = ()) -> Pipeline:
     """Compose the shared preprocessing stages with a final estimator."""
-    return Pipeline(stages=build_preprocessing_stages() + [estimator])
+    return Pipeline(stages=build_preprocessing_stages(extra_inputs) + [estimator])

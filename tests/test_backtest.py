@@ -1,6 +1,9 @@
 from datetime import datetime, timedelta
 
-from energy_pipeline import backtest
+import pytest
+
+from energy_pipeline import backtest, features
+from energy_pipeline.schemas import WEATHER_NUMERIC_COLS
 
 
 def test_complete_intervals_reject_missing_and_duplicate_hours(spark):
@@ -55,3 +58,31 @@ def test_audit_separates_suspect_steam_series(spark):
         ("s", False): 1.0,
         ("e", False): 2.0,
     }
+
+
+def test_previous_weather_has_no_future_observations(spark):
+    start = datetime(2022, 10, 1)
+    rows = [
+        (1, start + timedelta(hours=h), temp, 0.0, 0.0, 0.0, angle, 1.0)
+        for h, temp, angle in [(0, 10.0, 350.0), (1, 12.0, 10.0), (6, 99.0, 90.0)]
+    ]
+    raw = spark.createDataFrame(rows, ["site_id", "timestamp", *WEATHER_NUMERIC_COLS])
+    first, second = backtest.previous_weather(raw).orderBy("interval_start").collect()
+    assert first.interval_start == start + timedelta(hours=6)
+    assert first.air_temperature == 11.0
+    assert first.wind_direction % 360 == pytest.approx(0.0)
+    assert second.air_temperature == 99.0
+
+
+def test_weekly_features_follow_local_calendar(spark):
+    start = datetime(2022, 10, 2, 18)
+    times = [(start + timedelta(hours=h),) for h in (0, 6, 174)]
+    frame = spark.createDataFrame(times, ["interval_start"])
+    frame = features.add_time_features(frame, "interval_start")
+    sunday, monday, next_monday = (
+        features.add_weekly_features(frame, "interval_start").orderBy("interval_start").collect()
+    )
+    assert sunday.is_weekend == 1
+    assert monday.is_weekend == 0
+    assert monday.week_sin == pytest.approx(0.0)
+    assert monday.week_cos == next_monday.week_cos == 1.0
