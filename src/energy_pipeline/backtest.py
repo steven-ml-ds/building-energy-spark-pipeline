@@ -56,11 +56,14 @@ def building_errors(predictions: DataFrame) -> DataFrame:
     """Score both methods on exactly the same rows and give each building equal weight."""
     errors = predictions.select(
         "building_id",
+        LABEL,
         F.abs(F.col(LABEL) - F.col("last_week")).alias("weekly"),
         F.abs(F.col(LABEL) - F.col("prediction")).alias("gbt"),
     )
     return errors.groupBy("building_id").agg(
         F.count("*").alias("rows"),
+        F.sum(LABEL).alias("total"),
+        F.sum(F.col(LABEL) ** 2).alias("squares"),
         F.avg("weekly").alias("weekly_mae"),
         F.avg("gbt").alias("gbt_mae"),
         F.sum(F.col("weekly") ** 2).alias("weekly_sse"),
@@ -69,12 +72,16 @@ def building_errors(predictions: DataFrame) -> DataFrame:
 
 
 def compare(predictions: DataFrame) -> dict:
+    # Pooled R² uses the global mean, not an average of per-building R² values.
+    sst = F.sum("squares") - F.sum("total") ** 2 / F.sum("rows")
     return (
         building_errors(predictions)
         .agg(
             F.sum("rows").alias("scored_intervals"),
             F.count("*").alias("buildings"),
             F.sum((F.col("gbt_mae") < F.col("weekly_mae")).cast("int")).alias("gbt_wins"),
+            F.when(sst > 0, 1 - F.sum("weekly_sse") / sst).alias("weekly_r2"),
+            F.when(sst > 0, 1 - F.sum("gbt_sse") / sst).alias("gbt_r2"),
             F.avg("weekly_mae").alias("weekly_building_mae"),
             F.avg("gbt_mae").alias("gbt_building_mae"),
             F.sqrt(F.sum("weekly_sse") / F.sum("rows")).alias("weekly_rmse"),

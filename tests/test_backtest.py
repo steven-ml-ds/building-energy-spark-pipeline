@@ -45,6 +45,18 @@ def test_compare_weights_buildings_equally(spark):
     assert scores["gbt_wins"] == 1
     assert scores["weekly_building_mae"] == 1
     assert scores["gbt_building_mae"] == 2
+    assert scores["gbt_r2"] is None
+    assert scores["weekly_r2"] is None
+
+
+def test_r2_uses_pooled_variance_across_buildings(spark):
+    frame = spark.createDataFrame(
+        [(1, 2.0, 3.0, 2.0), (2, 4.0, 3.0, 4.0)],
+        ["building_id", backtest.LABEL, "last_week", "prediction"],
+    )
+    scores = backtest.compare(frame)
+    assert scores["weekly_r2"] == 0
+    assert scores["gbt_r2"] == 1
 
 
 def test_audit_separates_suspect_steam_series(spark):

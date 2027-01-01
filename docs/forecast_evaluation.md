@@ -29,4 +29,7 @@ The weekly baseline repeats the same building's electricity use at the same loca
 seven days earlier. Both methods are scored only where this reading exists. Compare
 `scored_intervals` with `intervals` to check coverage. Building MAE gives each building
 equal weight. RMSE weights each interval equally. A win means strictly lower MAE for
-that building. The experiment does not publish or replace a model.
+that building. The target is pooled R² of at least 0.80 on the held-out electricity
+intervals, calculated on the original scale using the global mean of the matched labels.
+R² is undefined for a constant target. Report the baseline alongside it, since a high
+pooled R² can conceal poor performance for individual buildings. The experiment does not publish or replace a model.
